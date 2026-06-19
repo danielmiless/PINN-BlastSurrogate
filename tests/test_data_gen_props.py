@@ -1,0 +1,293 @@
+"""Property-based tests for the data generation module (data_gen.py)."""
+
+import pytest
+from hypothesis import given, assume, settings, HealthCheck
+from hypothesis import strategies as st
+
+from src.data_gen import KingeryBulmashModel
+
+
+# Feature: pinn-blast-surrogate, Property 4: Kingery-Bulmash Inversion Round-Trip
+@pytest.mark.property
+@settings(max_examples=25)
+@given(
+    W=st.floats(min_value=1.0, max_value=1000.0, allow_nan=False, allow_infinity=False),
+    R=st.floats(min_value=1.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+)
+def test_kb_inversion_round_trip(W: float, R: float) -> None:
+    """Property 4: Computing P_so from (W, R) then inverting recovers W with relative error < 1e-4.
+
+    **Validates: Requirements 2.3**
+    """
+    # Filter to Z ∈ [0.5, 40] for numerical stability within polynomial fit range
+    Z = R / (W ** (1.0 / 3.0))
+    assume(0.5 <= Z <= 40.0)
+
+    model = KingeryBulmashModel()
+
+    # Forward: compute P_so from Z
+    P_so = model.compute_P_so(Z)
+
+    # Inverse: recover W from (P_so, R)
+    W_recovered = model.invert_P_so_to_W(P_so, R)
+
+    # Assert round-trip accuracy
+    relative_error = abs(W_recovered - W) / W
+    assert relative_error < 1e-4, (
+        f"Round-trip inversion failed: W={W}, R={R}, Z={Z}, "
+        f"P_so={P_so}, W_recovered={W_recovered}, "
+        f"relative_error={relative_error:.2e}"
+    )
+
+
+# Feature: pinn-blast-surrogate, Property 9: Kingery-Bulmash Model Monotonicity
+@pytest.mark.property
+@settings(max_examples=25)
+@given(
+    Z1=st.floats(min_value=0.05, max_value=39.99, allow_nan=False, allow_infinity=False),
+    Z2=st.floats(min_value=0.05, max_value=40.0, allow_nan=False, allow_infinity=False),
+)
+def test_kb_monotonicity(Z1: float, Z2: float) -> None:
+    """Property 9: Kingery-Bulmash Model Monotonicity.
+
+    For any two scaled distances Z1 < Z2 where both are in [0.05, 40] m/kg^(1/3),
+    the Kingery-Bulmash model SHALL produce P_so(Z1) > P_so(Z2) (peak overpressure
+    decreases with distance), and all outputs (P_so, t_plus, impulse) SHALL be
+    strictly positive.
+
+    **Validates: Requirements 4.1**
+    """
+    # Ensure Z1 < Z2 with sufficient separation to avoid floating-point
+    # precision issues where near-identical inputs produce identical outputs.
+    assume(Z1 + 1e-10 < Z2)
+
+    kb = KingeryBulmashModel()
+
+    params1 = kb.compute_blast_params(Z1)
+    params2 = kb.compute_blast_params(Z2)
+
+    # P_so must be monotonically decreasing: closer blast = higher overpressure
+    assert params1.P_so > params2.P_so, (
+        f"P_so should decrease with Z: P_so({Z1}) = {params1.P_so} "
+        f"should be > P_so({Z2}) = {params2.P_so}"
+    )
+
+    # All outputs must be strictly positive for both Z values
+    for label, params in [("Z1", params1), ("Z2", params2)]:
+        assert params.P_so > 0, f"P_so must be positive for {label}={params.Z}"
+        assert params.t_plus > 0, f"t_plus must be positive for {label}={params.Z}"
+        assert params.impulse > 0, f"impulse must be positive for {label}={params.Z}"
+
+
+# Feature: pinn-blast-surrogate, Property 10: Data Generator Scaled Distance Validation
+@pytest.mark.property
+@settings(max_examples=25)
+@given(
+    Z=st.one_of(
+        st.floats(min_value=0.001, max_value=0.049, allow_nan=False, allow_infinity=False),
+        st.floats(min_value=40.01, max_value=1000.0, allow_nan=False, allow_infinity=False),
+    )
+)
+def test_compute_blast_params_rejects_out_of_range_Z(Z: float) -> None:
+    """Property 10: (W, R) yielding Z outside [0.05, 40] raises ValueError with correct message.
+
+    **Validates: Requirements 4.6**
+    """
+    model = KingeryBulmashModel()
+
+    with pytest.raises(ValueError) as exc_info:
+        model.compute_blast_params(Z)
+
+    error_message = str(exc_info.value)
+    # Assert the error message contains the Z value
+    assert f"{Z:.4f}" in error_message
+    # Assert the error message contains the valid bounds
+    assert "0.05" in error_message
+    assert "40" in error_message
+
+
+import numpy as np
+
+from src.data_gen import DataGenerator
+from src.models import BlastParameters
+
+
+# Feature: pinn-blast-surrogate, Property 11: Sensor Noise Statistics Consistency
+@pytest.mark.property
+@settings(max_examples=25)
+@given(
+    P_so=st.floats(min_value=100.0, max_value=1e7, allow_nan=False, allow_infinity=False),
+    t_plus=st.floats(min_value=0.001, max_value=1.0, allow_nan=False, allow_infinity=False),
+    b=st.floats(min_value=0.1, max_value=10.0, allow_nan=False, allow_infinity=False),
+    snr_db=st.floats(min_value=5.0, max_value=40.0, allow_nan=False, allow_infinity=False),
+)
+def test_sensor_noise_statistics_consistency(
+    P_so: float, t_plus: float, b: float, snr_db: float
+) -> None:
+    """Property 11: Sensor noise variance matches specified SNR within 20% relative tolerance.
+
+    For any Friedlander waveform and configured SNR level, the synthetic sensor data
+    generated by the Data Generator SHALL have noise with variance matching the specified
+    SNR within 20% relative tolerance (verified over 100+ samples to account for
+    statistical variation).
+
+    **Validates: Requirements 4.3**
+    """
+    params = BlastParameters(
+        W=1.0, R=1.0, Z=1.0, P_so=P_so, t_plus=t_plus, b=b, impulse=1.0
+    )
+
+    dg = DataGenerator()
+    n_sensors = 200  # 200 sensors to get 100+ noise samples for statistical verification
+    n_samples_per_sensor = 10
+
+    # Generate noisy sensor data: shape (n_sensors, n_samples_per_sensor, 2)
+    sensor_data = dg.generate_sensor_data(
+        params, n_sensors=n_sensors, n_samples_per_sensor=n_samples_per_sensor, snr_db=snr_db
+    )
+
+    # Compute the clean Friedlander signal at the same time points
+    t_points = np.linspace(0.0, t_plus, n_samples_per_sensor)
+    tau = t_points / t_plus
+    clean_pressure = P_so * (1.0 - tau) * np.exp(-b * tau)
+
+    # Extract noise: noisy_pressure - clean_pressure for all sensors
+    noisy_pressure = sensor_data[:, :, 1]  # shape (n_sensors, n_samples_per_sensor)
+    noise = noisy_pressure - clean_pressure[np.newaxis, :]  # broadcast clean signal
+
+    # Compute measured noise variance across all noise samples
+    measured_noise_variance = np.var(noise)
+
+    # Compute expected noise variance from SNR formula:
+    # noise_std = signal_rms / 10^(snr_db/20)
+    # noise_variance = signal_rms^2 / 10^(snr_db/10)
+    signal_rms = np.sqrt(np.mean(clean_pressure ** 2))
+    expected_noise_variance = signal_rms ** 2 / (10.0 ** (snr_db / 10.0))
+
+    # Verify within 20% relative tolerance
+    assert expected_noise_variance > 0, "Expected noise variance must be positive"
+    relative_error = abs(measured_noise_variance - expected_noise_variance) / expected_noise_variance
+    assert relative_error < 0.20, (
+        f"Noise variance mismatch: measured={measured_noise_variance:.6e}, "
+        f"expected={expected_noise_variance:.6e}, relative_error={relative_error:.4f}, "
+        f"P_so={P_so}, t_plus={t_plus}, b={b}, snr_db={snr_db}"
+    )
+
+
+# Feature: pinn-blast-surrogate, Property 14: Friedlander Implementation Accuracy
+@pytest.mark.property
+@settings(max_examples=25)
+@given(
+    P_so=st.floats(min_value=100.0, max_value=1e8, allow_nan=False, allow_infinity=False),
+    t_plus=st.floats(min_value=0.001, max_value=1.0, allow_nan=False, allow_infinity=False),
+    b=st.floats(min_value=0.1, max_value=10.0, allow_nan=False, allow_infinity=False),
+    tau=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+)
+def test_friedlander_implementation_accuracy(
+    P_so: float, t_plus: float, b: float, tau: float
+) -> None:
+    """Property 14: Friedlander waveform matches analytical formula with relative error < 1e-6.
+
+    For any valid parameters (P_so > 0, t_plus > 0, b > 0) and any time t in [0, t_plus],
+    the Data Generator's Friedlander waveform SHALL match:
+        P_so * (1 - t/t_plus) * exp(-b * t/t_plus)
+    with relative error < 1e-6.
+
+    **Validates: Requirements 8.1**
+    """
+    # Create BlastParameters with placeholder values for fields not used in waveform
+    params = BlastParameters(
+        W=1.0, R=1.0, Z=1.0, P_so=P_so, t_plus=t_plus, b=b, impulse=1.0
+    )
+
+    dg = DataGenerator()
+    t_array, P_array = dg.generate_friedlander_waveform(params, n_timesteps=200)
+
+    # Compute the time point we want to check using normalized tau
+    t_check = tau * t_plus
+
+    # Find the nearest index in the generated waveform
+    idx = np.argmin(np.abs(t_array - t_check))
+    P_computed = P_array[idx]
+
+    # Compute the analytical value at the same time point used by the implementation
+    t_actual = t_array[idx]
+    tau_actual = t_actual / t_plus
+    P_analytical = P_so * (1.0 - tau_actual) * np.exp(-b * tau_actual)
+
+    # Use relative error for values away from zero, absolute error near zero
+    if abs(P_analytical) > 1e-10 * P_so:
+        relative_error = abs(P_computed - P_analytical) / abs(P_analytical)
+        assert relative_error < 1e-6, (
+            f"Friedlander accuracy failed: P_so={P_so}, t_plus={t_plus}, b={b}, "
+            f"t={t_actual}, P_computed={P_computed}, P_analytical={P_analytical}, "
+            f"relative_error={relative_error:.2e}"
+        )
+    else:
+        # For values near zero, use absolute tolerance scaled by P_so
+        absolute_error = abs(P_computed - P_analytical)
+        assert absolute_error < 1e-6 * P_so, (
+            f"Friedlander accuracy failed near zero: P_so={P_so}, t_plus={t_plus}, "
+            f"b={b}, t={t_actual}, P_computed={P_computed}, P_analytical={P_analytical}, "
+            f"absolute_error={absolute_error:.2e}"
+        )
+
+
+from src.models import PlateParameters
+
+
+# Feature: pinn-blast-surrogate, Property 15: Navier Series Convergence
+@pytest.mark.property
+@settings(max_examples=25, suppress_health_check=[HealthCheck.too_slow], deadline=None)
+@given(
+    a=st.floats(min_value=0.3, max_value=3.0, allow_nan=False, allow_infinity=False),
+    b_dim=st.floats(min_value=0.3, max_value=3.0, allow_nan=False, allow_infinity=False),
+    h=st.floats(min_value=0.002, max_value=0.05, allow_nan=False, allow_infinity=False),
+    E=st.floats(min_value=60e9, max_value=220e9, allow_nan=False, allow_infinity=False),
+    rho=st.floats(min_value=2500.0, max_value=8500.0, allow_nan=False, allow_infinity=False),
+    nu=st.floats(min_value=0.25, max_value=0.35, allow_nan=False, allow_infinity=False),
+)
+def test_navier_series_convergence(
+    a: float, b_dim: float, h: float, E: float, rho: float, nu: float
+) -> None:
+    """Property 15: Navier series converges with relative difference < 0.1% between last two partial sums.
+
+    For any valid plate parameters within supported ranges, the Navier double-series
+    analytical solution SHALL converge such that the relative difference between the
+    last two partial sums is < 0.1%.
+
+    **Validates: Requirements 4.4**
+    """
+    plate_params = PlateParameters(a=a, b_dim=b_dim, h=h, E=E, rho=rho, nu=nu)
+
+    # Use a moderate blast scenario (Z=5 gives reasonable loading)
+    kb = KingeryBulmashModel()
+    blast_params = kb.compute_blast_params(5.0)
+
+    dg = DataGenerator()
+
+    # Small grid for speed in property testing
+    nx, ny, nt = 10, 10, 20
+
+    # Compute deflection with N=50 terms (default) and N=40 terms
+    w_50 = dg.generate_plate_reference(
+        plate_params, blast_params, nx=nx, ny=ny, nt=nt, n_series_terms=50
+    )
+    w_40 = dg.generate_plate_reference(
+        plate_params, blast_params, nx=nx, ny=ny, nt=nt, n_series_terms=40
+    )
+
+    max_w_50 = np.max(np.abs(w_50))
+
+    # Skip degenerate cases where deflection is essentially zero
+    assume(max_w_50 > 0)
+
+    # Relative difference between the two solutions
+    max_diff = np.max(np.abs(w_50 - w_40))
+    rel_diff = max_diff / max_w_50
+
+    assert rel_diff < 1e-3, (
+        f"Navier series did not converge: relative difference between "
+        f"n_series_terms=50 and n_series_terms=40 is {rel_diff:.6e} (> 0.1%). "
+        f"Plate params: a={a}, b_dim={b_dim}, h={h}, E={E}, rho={rho}, nu={nu}"
+    )

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pinn-blast-surrogate"
+version = "0.1.0"
+description = "Physics-informed neural network surrogate for blast overpressure prediction and structural plate response"
+requires-python = ">=3.10"
+dependencies = [
+    "deepxde>=1.11.0",
+    "torch>=2.0.0",
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "matplotlib>=3.7.0",
+    "plotly>=5.14.0",
+    "streamlit>=1.28.0",
+    "tqdm>=4.65.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "hypothesis>=6.82.0",
+    "pytest-benchmark>=4.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "property: Property-based tests using Hypothesis",
+    "integration: Integration tests requiring trained models",
+    "benchmark: Performance benchmark tests",
+]
