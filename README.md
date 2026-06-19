@@ -110,7 +110,7 @@ PINN-BlastSurrogate/
 
 Run the project on free GPU hardware using the Colab notebook:
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/your-username/PINN-BlastSurrogate/blob/main/notebooks/colab_quickstart.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/danielmiless/PINN-BlastSurrogate/blob/main/notebooks/colab_quickstart.ipynb)
 
 The notebook provides a guided walkthrough of the full pipeline — data generation, model training (forward, inverse, plate), and inline visualization — with GPU acceleration and no local setup required.
 
