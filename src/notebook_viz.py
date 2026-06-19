@@ -189,21 +189,23 @@ class InlineVisualizer:
     def _output(self, fig: Figure, save_path: Optional[str]) -> Optional[Figure]:
         """Handle dual-mode output: inline display or PNG save.
 
-        In notebook environments, returns the Figure for inline rendering.
-        In non-notebook environments, saves to save_path as PNG.
+        In notebook environments, saves to save_path (if provided) and returns
+        the Figure for inline rendering.
+        In non-notebook environments, saves to save_path as PNG and closes the figure.
 
         Args:
             fig: The matplotlib Figure to output.
-            save_path: File path for PNG save (used outside notebooks).
+            save_path: File path for PNG save.
 
         Returns:
             Figure if in notebook, None if saved to file.
         """
+        if save_path is not None:
+            fig.savefig(save_path, format="png", dpi=150, bbox_inches="tight")
+
         if self.is_notebook():
             return fig
 
-        # Non-notebook mode: save to file
-        if save_path is not None:
-            fig.savefig(save_path, format="png", dpi=150, bbox_inches="tight")
+        # Non-notebook mode: close figure after saving
         plt.close(fig)
         return None
